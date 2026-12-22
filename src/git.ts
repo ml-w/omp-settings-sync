@@ -94,24 +94,34 @@ export async function countAheadBehind(upstream: string, dir: string): Promise<{
   return { behind: Number(behind), ahead: Number(ahead) };
 }
 
-export async function fetchOrigin(dir: string): Promise<boolean> {
-  try {
-    await git(["fetch", "origin"], dir);
-    return true;
-  } catch {
-    return false;
+function gitErrorMessage(error: unknown): string {
+  if (error && typeof error === "object" && "stderr" in error && typeof error.stderr === "string" && error.stderr.trim()) {
+    return error.stderr.trim();
   }
+  return error instanceof Error ? error.message : String(error);
+}
+
+export async function fetchOriginDetailed(dir: string): Promise<{ ok: boolean; error?: string }> {
+  try {
+    await git(["fetch", "origin"], dir, 45_000);
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: gitErrorMessage(error) };
+  }
+}
+
+export async function fetchOrigin(dir: string): Promise<boolean> {
+  return (await fetchOriginDetailed(dir)).ok;
 }
 
 export async function isRemoteReachable(dir: string): Promise<boolean> {
   try {
-    await git(["ls-remote", "--heads", "origin"], dir, 8000);
+    await git(["ls-remote", "--heads", "origin"], dir, 15_000);
     return true;
   } catch {
     return false;
   }
 }
-
 
 export async function integrateUpstream(upstream: string, dir: string): Promise<boolean> {
   try {
@@ -129,13 +139,17 @@ export async function integrateUpstream(upstream: string, dir: string): Promise<
   }
 }
 
-export async function pushOrigin(first = false, dir: string): Promise<boolean> {
+export async function pushOriginDetailed(first = false, dir: string): Promise<{ ok: boolean; error?: string }> {
   try {
-    await git(["push", "-u", "origin", "HEAD"], dir, 20_000);
-    return true;
-  } catch {
-    return false;
+    await git(["push", "-u", "origin", "HEAD"], dir, 45_000);
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: gitErrorMessage(error) };
   }
+}
+
+export async function pushOrigin(first = false, dir: string): Promise<boolean> {
+  return (await pushOriginDetailed(first, dir)).ok;
 }
 
 

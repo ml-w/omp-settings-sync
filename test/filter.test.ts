@@ -333,6 +333,7 @@ dev:
   const once = await run("smudge", cleaned);
   const twice = await run("smudge", once);
   assert.equal(twice, once);
+  assert.equal(await run("clean", once), cleaned);
   assert.equal([...once.matchAll(/^setupVersion:/gm)].length, 1);
   assert.match(once, /autoqaConsent: denied/);
 });

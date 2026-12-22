@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { Ctx, Deps } from "./config.js";
@@ -99,7 +100,76 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-export async function withLock<T>(ctx: Ctx, fn: () => Promise<T>, deps?: Deps): Promise<T | undefined> {
+async function linkLockPayload(lock: string): Promise<"acquired" | "busy"> {
+  const tmp = `${lock}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
+  try {
+    await fs.link(tmp, lock);
+    return "acquired";
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return "busy";
+    throw error;
+  } finally {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+  }
+}
+
+async function tryAcquireFileLock(lock: string): Promise<"acquired" | "busy"> {
+  if ((await linkLockPayload(lock)) === "acquired") {
+    return "acquired";
+  }
+  try {
+    const lockRaw = await fs.readFile(lock, "utf8");
+    const lockData: unknown = JSON.parse(lockRaw);
+    if (
+      lockData &&
+      typeof lockData === "object" &&
+      "pid" in lockData &&
+      typeof lockData.pid === "number" &&
+      "startedAt" in lockData &&
+      typeof lockData.startedAt === "string"
+    ) {
+      if (lockData.pid !== process.pid && isProcessAlive(lockData.pid)) {
+        if (Date.now() - Date.parse(lockData.startedAt) < 600_000) {
+          return "busy";
+        }
+      }
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return linkLockPayload(lock);
+    }
+    try {
+      const stat = await fs.stat(lock);
+      if (Date.now() - stat.mtimeMs < 5_000) {
+        return "busy";
+      }
+    } catch (statErr) {
+      if ((statErr as NodeJS.ErrnoException).code === "ENOENT") {
+        return linkLockPayload(lock);
+      }
+    }
+  }
+
+  // Serialize stale-lock cleanup so two contenders cannot unlink each other's fresh lock.
+  const cleanupLock = `${lock}.cleanup`;
+  if ((await linkLockPayload(cleanupLock)) !== "acquired") {
+    return "busy";
+  }
+  try {
+    await fs.rm(lock, { force: true });
+    return await linkLockPayload(lock);
+  } finally {
+    await fs.rm(cleanupLock, { force: true }).catch(() => {});
+  }
+}
+
+export async function withLock<T>(
+  ctx: Ctx,
+  fn: () => Promise<T>,
+  deps?: Deps,
+  options?: { waitMs?: number }
+): Promise<T | undefined> {
   const dir = dirOf(deps);
   await fs.mkdir(stateDir(dir), { recursive: true });
   const lock = lockPath(dir);
@@ -109,34 +179,12 @@ export async function withLock<T>(ctx: Ctx, fn: () => Promise<T>, deps?: Deps): 
 
   try {
     // 2. Acquire cross-process file lock
-    try {
-      const handle = await fs.open(lock, "wx");
-      await handle.writeFile(JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
-      await handle.close();
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      try {
-        const lockRaw = await fs.readFile(lock, "utf8");
-        const lockData: unknown = JSON.parse(lockRaw);
-        if (
-          lockData &&
-          typeof lockData === "object" &&
-          "pid" in lockData &&
-          typeof lockData.pid === "number" &&
-          "startedAt" in lockData &&
-          typeof lockData.startedAt === "string"
-        ) {
-          if (lockData.pid !== process.pid && isProcessAlive(lockData.pid)) {
-            if (Date.now() - Date.parse(lockData.startedAt) < 600_000) {
-              return undefined;
-            }
-          }
-        }
-      } catch {}
-      await fs.rm(lock, { force: true });
-      const handle = await fs.open(lock, "wx");
-      await handle.writeFile(JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
-      await handle.close();
+    const deadline = Date.now() + (options?.waitMs ?? 0);
+    while ((await tryAcquireFileLock(lock)) === "busy") {
+      if (Date.now() >= deadline) {
+        return undefined;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
     }
 
     try {

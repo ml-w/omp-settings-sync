@@ -1,11 +1,8 @@
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { dirOf } from "./config.js";
-import { countAheadBehind, isSyncableRepo, pushOrigin, upstreamRef } from "./git.js";
+import { isSyncableRepo } from "./git.js";
 import { isSubagentChild, withLock, writeSyncState } from "./lock.js";
 import {
   checkAndBackgroundSync,
-  commitLocalChanges,
-  prepareCommit,
   runDisableVault,
   runEnableVault,
   runInit,
@@ -27,8 +24,12 @@ export default function gitSyncExtension(pi: ExtensionAPI) {
     const arg = rest.join(" ");
 
     try {
-      await withLock(ctx, async () => {
-        if (command === "init") {
+      let ran = false;
+      await withLock(
+        ctx,
+        async () => {
+          ran = true;
+          if (command === "init") {
           return runInit(arg, ctx);
         }
         if (command === "link") {
@@ -77,8 +78,14 @@ export default function gitSyncExtension(pi: ExtensionAPI) {
           }
           throw new Error("Unknown vault subcommand. Usage: /ompsync vault [enable|disable|unlock|lock|status]");
         }
-        throw new Error("Unknown command. Usage: /ompsync [init|link|status|sync|reset|push|pull|unlock|lock|vault]");
-      });
+          throw new Error("Unknown command. Usage: /ompsync [init|link|status|sync|reset|push|pull|unlock|lock|vault]");
+        },
+        undefined,
+        { waitMs: 15_000 }
+      );
+      if (!ran) {
+        ctx.ui.notify("omp-sync: another omp session is currently syncing; try again shortly.", "warning");
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       ctx.ui.notify(`omp-sync: ${msg}`, "error");
@@ -147,20 +154,14 @@ export default function gitSyncExtension(pi: ExtensionAPI) {
     if (reason === "reload" || isSubagentChild() || !(await isSyncableRepo())) return;
 
     try {
-      await withLock(ctx, async () => {
-        await prepareCommit(undefined, ctx);
-        await commitLocalChanges(undefined, undefined, ctx);
-        const dir = dirOf();
-        const upstream = await upstreamRef(dir);
-        if (!upstream) {
-          await pushOrigin(true, dir);
-        } else {
-          const { ahead, behind } = await countAheadBehind(upstream, dir);
-          if (ahead > 0 && behind === 0) {
-            await pushOrigin(false, dir);
-          }
-        }
-      });
+      await withLock(
+        ctx,
+        async () => {
+          await runSync(ctx, { auto: true, push: true, skipRestore: true });
+        },
+        undefined,
+        { waitMs: 5_000 }
+      );
     } catch {}
   });
 }

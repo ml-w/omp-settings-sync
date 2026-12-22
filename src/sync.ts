@@ -8,6 +8,7 @@ import { DEFAULT_SYNC_REPO_NAME, defaultGh, LIKELY_SYNC_REPO_NAMES, parseRepoRef
 import {
   countAheadBehind,
   fetchOrigin,
+  fetchOriginDetailed,
   getConflictState,
   getSyncDivergence,
   git,
@@ -21,6 +22,7 @@ import {
   isRemoteReachable,
   isSyncableRepo,
   pushOrigin,
+  pushOriginDetailed,
   upstreamRef,
 } from "./git.js";
 import { memorySnapshotHashes, restoreMemorySnapshots, writeMemorySnapshots } from "./memory.js";
@@ -607,7 +609,7 @@ export async function runReset(ctx: Ctx, deps?: Deps): Promise<void> {
 
 export async function runSync(
   ctx: Ctx,
-  options: { auto: boolean; push: boolean; skipPull?: boolean; discardLocal?: boolean },
+  options: { auto: boolean; push: boolean; skipPull?: boolean; discardLocal?: boolean; skipRestore?: boolean },
   deps?: Deps
 ): Promise<void> {
   const dir = dirOf(deps);
@@ -648,19 +650,45 @@ export async function runSync(
       changed.push("committed local changes");
     }
 
+    const applyPulledState = async (memoryBefore: Map<string, string>) => {
+      if (!changed.includes("pulled updates")) {
+        changed.push("pulled updates");
+      }
+      if (options.skipRestore) return;
+      const restoredMemory = await restoreMemorySnapshots(
+        dir,
+        [...(await memorySnapshotHashes(dir))].filter(([rel, hash]) => memoryBefore.get(rel) !== hash).map(([rel]) => rel),
+      );
+      if (restoredMemory.length) changed.push(`restored memory (${restoredMemory.length} db, restart omp to load)`);
+
+      // If remote updated vault.enc and we have a cached password, update local credentials
+      const vaultStatus = await getVaultStatus(dir);
+      if (vaultStatus === "unlocked") {
+        const password = await getCachedVaultPassword(dir);
+        const vaultRaw = await readVaultFile(dir);
+        if (password && vaultRaw) {
+          try {
+            const payload = decryptPayload(vaultRaw, password);
+            await unpackSensitiveFiles(dir, payload);
+          } catch {}
+        }
+      }
+    };
+
     if (!options.skipPull) {
       updateSyncProgress(ctx, 50, "Fetching remote updates...");
-      if (!(await fetchOrigin(dir))) {
+      const fetchRes = await fetchOriginDetailed(dir);
+      if (!fetchRes.ok) {
         const reachable = await isRemoteReachable(dir);
         if (!reachable) {
           notify(
             ctx,
-            "omp-sync: remote repository is unreachable or was deleted on GitHub. Run '/ompsync init' to recreate it.",
+            `omp-sync: remote repository is unreachable (${fetchRes.error ?? "fetch failed"}). Check network/credentials or run '/ompsync init' if deleted.`,
             "warning",
             deps
           );
         } else if (!options.auto) {
-          notify(ctx, "omp-sync: fetch failed; skipped pull/push.", "warning", deps);
+          notify(ctx, `omp-sync: fetch failed (${fetchRes.error ?? "unknown error"}); skipped pull/push.`, "warning", deps);
         }
         return;
       }
@@ -678,47 +706,51 @@ export async function runSync(
             }
             throw new Error(`local and remote diverged with conflicts; rebase aborted in ${dir}. Run '/ompsync reset' to discard local changes and sync from remote.`);
           }
-          changed.push("pulled updates");
-          const restoredMemory = await restoreMemorySnapshots(
-            dir,
-            [...(await memorySnapshotHashes(dir))].filter(([rel, hash]) => memoryBefore.get(rel) !== hash).map(([rel]) => rel),
-          );
-          if (restoredMemory.length) changed.push(`restored memory (${restoredMemory.length} db, restart omp to load)`);
-
-          // If remote updated vault.enc and we have a cached password, update local credentials
-          const vaultStatus = await getVaultStatus(dir);
-          if (vaultStatus === "unlocked") {
-            const password = await getCachedVaultPassword(dir);
-            const vaultRaw = await readVaultFile(dir);
-            if (password && vaultRaw) {
-              try {
-                const payload = decryptPayload(vaultRaw, password);
-                await unpackSensitiveFiles(dir, payload);
-              } catch {}
-            }
-          }
+          await applyPulledState(memoryBefore);
         }
       }
     }
 
+    let behindAfterPushCheck = 0;
     if (options.push) {
       updateSyncProgress(ctx, 90, "Pushing changes to remote...");
-      const upstream = (await upstreamRef(dir)) ?? `origin/${await defaultBranch(dir)}`;
+      const upstreamCurrent = await upstreamRef(dir);
+      const upstream = upstreamCurrent ?? `origin/${await defaultBranch(dir)}`;
       let pushed = false;
-      const { ahead } = await countAheadBehind(upstream, dir).catch(() => ({ ahead: 1, behind: 0 }));
+      const { ahead, behind } = await countAheadBehind(upstream, dir).catch(() => ({ ahead: 1, behind: 0 }));
+      behindAfterPushCheck = behind;
       if (ahead > 0) {
-        pushed = await pushOrigin(false, dir);
+        let pushRes = await pushOriginDetailed(false, dir);
         // Push rejected (race condition where remote was updated concurrently)
-        if (!pushed) {
+        if (!pushRes.ok) {
           updateSyncProgress(ctx, 92, "Remote advanced, reconciling changes...");
-          if (await fetchOrigin(dir)) {
-            if (await integrateUpstream(upstream, dir)) {
-              pushed = await pushOrigin(false, dir);
+          const fetchRes = await fetchOriginDetailed(dir);
+          if (fetchRes.ok) {
+            const memoryBefore = await memorySnapshotHashes(dir);
+            const { behind: newBehind } = await countAheadBehind(upstream, dir).catch(() => ({ behind: 0, ahead: 0 }));
+            if (newBehind > 0) {
+              if (!(await integrateUpstream(upstream, dir))) {
+                if (config.discardLocalOnConflict) {
+                  await git(["rebase", "--abort"], dir).catch(() => {});
+                  return runReset(ctx, deps);
+                }
+                throw new Error(`local and remote diverged with conflicts; rebase aborted in ${dir}. Run '/ompsync reset' to discard local changes and sync from remote.`);
+              }
+              await applyPulledState(memoryBefore);
+              pushRes = await pushOriginDetailed(false, dir);
             }
           }
         }
-      } else if (!upstreamRef(dir)) {
-        pushed = await pushOrigin(true, dir);
+        if (!pushRes.ok) {
+          throw new Error(`push failed: ${pushRes.error ?? "unknown git error"}`);
+        }
+        pushed = true;
+      } else if (!upstreamCurrent) {
+        const pushRes = await pushOriginDetailed(true, dir);
+        if (!pushRes.ok) {
+          throw new Error(`push failed: ${pushRes.error ?? "unknown git error"}`);
+        }
+        pushed = true;
       }
       if (pushed) changed.push("pushed");
     }
@@ -729,7 +761,13 @@ export async function runSync(
     if (changed.some((x) => x.startsWith("pulled"))) {
       notify(ctx, `omp-sync: ${changed.join(", ")}. Run /reload to apply pulled config.`, "info", deps);
     } else if (!options.auto) {
-      notify(ctx, changed.length ? `omp-sync: ${changed.join(", ")}.` : "omp-sync: already up to date.", "info", deps);
+      if (changed.length) {
+        notify(ctx, `omp-sync: ${changed.join(", ")}.`, "info", deps);
+      } else if (options.skipPull && behindAfterPushCheck > 0) {
+        notify(ctx, `omp-sync: nothing to push (behind remote by ${behindAfterPushCheck} commit${behindAfterPushCheck > 1 ? "s" : ""} — run /ompsync pull).`, "info", deps);
+      } else {
+        notify(ctx, "omp-sync: already up to date.", "info", deps);
+      }
     }
   } finally {
     clearSyncProgress(ctx);
@@ -740,22 +778,22 @@ export async function checkAndBackgroundSync(ctx: Ctx, deps?: Deps): Promise<boo
   const dir = dirOf(deps);
   if (isSubagentChild() || !(await isSyncableRepo(dir))) return false;
 
-  const localChanges = await hasLocalChanges(dir);
-  const config = await readConfig(deps, ctx);
-  const checkRemote = localChanges || (await shouldCheckRemote(deps, config.autoSyncIntervalMinutes ?? 5));
-
-  if (!localChanges && !checkRemote) return false;
-
-  const hasChanges = localChanges || (await hasRemoteChanges(dir));
-  if (checkRemote) {
-    await writeSyncState({ lastRemoteCheckAt: new Date().toISOString() }, dir).catch(() => {});
-  }
-
-  if (!hasChanges) return false;
-
   const ran = await withLock(
     ctx,
     async () => {
+      const localChanges = await hasLocalChanges(dir);
+      const config = await readConfig(deps, ctx);
+      const checkRemote = localChanges || (await shouldCheckRemote(deps, config.autoSyncIntervalMinutes ?? 5));
+
+      if (!localChanges && !checkRemote) return false;
+
+      const hasChanges = localChanges || (await hasRemoteChanges(dir));
+      if (checkRemote) {
+        await writeSyncState({ lastRemoteCheckAt: new Date().toISOString() }, dir).catch(() => {});
+      }
+
+      if (!hasChanges) return false;
+
       await writeSyncState({ lastAutoSyncAt: new Date().toISOString(), lastRemoteCheckAt: new Date().toISOString() }, dir);
       await runSync(ctx, { auto: true, push: true }, deps);
       return true;

@@ -119,6 +119,7 @@ function findMachineMatch(lines, key, from, drop) {
 
 function stripYamlMachineKeys(text, keys) {
   const lines = text.split(/\\r?\\n/);
+  if (lines.length && lines[lines.length - 1] === "") lines.pop();
   const drop = new Array(lines.length).fill(0);
   for (const key of keys) {
     let from = 0;
@@ -151,6 +152,7 @@ function stripYamlMachineKeys(text, keys) {
 
 function extractYamlMachineKeys(text, keys) {
   const lines = text.split(/\\r?\\n/);
+  if (lines.length && lines[lines.length - 1] === "") lines.pop();
   const keep = new Array(lines.length).fill(0);
   for (const key of keys) {
     let last = null;
@@ -241,7 +243,7 @@ export function stripYamlMachineKeys(text: string, keys: string[]): string {
   const lineEnding = text.includes("\r\n") ? "\r\n" : "\n";
   const lines = yamlFns().stripYamlMachineKeys(text, keys);
   if (!lines.length) return "";
-  return lines.join(lineEnding) + (text.endsWith("\n") || text.endsWith("\r\n") || lines.length ? lineEnding : "");
+  return lines.join(lineEnding) + lineEnding;
 }
 
 export function extractYamlMachineKeys(text: string, keys: string[]): string {

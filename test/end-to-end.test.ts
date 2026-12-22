@@ -284,8 +284,60 @@ test("runSync automatically reconciles and retries push on race condition", asyn
   assert.ok(await fs.readFile(path.join(b.dir, "skills", "skillA.md"), "utf8"));
 });
 
+test("runSync with skipPull surfaces conflict error instead of silently succeeding when push fails", async () => {
+  const a = await createMachineFixture("push-conflict-a");
+  const remote = await createBareRemote(a.root);
+  await runInit(remote, undefined, { dir: a.dir, gh: createFakeGh() });
+
+  const b = await createMachineFixture("push-conflict-b");
+  await runLink(remote, undefined, { dir: b.dir, gh: createFakeGh() });
+
+  await fs.writeFile(path.join(a.dir, "AGENTS.md"), "# From Machine A\n");
+  await runSync(undefined, { auto: false, push: true, skipPull: true }, { dir: a.dir });
+
+  await fs.writeFile(path.join(b.dir, "AGENTS.md"), "# From Machine B\n");
+  await assert.rejects(
+    () => runSync(undefined, { auto: false, push: true, skipPull: true }, { dir: b.dir }),
+    /diverged with conflicts|push failed/
+  );
+});
 
 
 
 
 
+
+
+test("runSync with skipPull reconciles a non-conflicting push race without duplicating 'pulled updates'", async () => {
+  const a = await createMachineFixture("race-notify-a");
+  const remote = await createBareRemote(a.root);
+  await runInit(remote, undefined, { dir: a.dir, gh: createFakeGh() });
+
+  const b = await createMachineFixture("race-notify-b");
+  await runLink(remote, undefined, { dir: b.dir, gh: createFakeGh() });
+
+  await fs.mkdir(path.join(a.dir, "skills"), { recursive: true });
+  await fs.mkdir(path.join(b.dir, "skills"), { recursive: true });
+  await fs.writeFile(path.join(a.dir, "skills", "skillA.md"), "# Skill A\n");
+  await fs.writeFile(path.join(b.dir, "skills", "skillB.md"), "# Skill B\n");
+
+  await runSync(undefined, { auto: false, push: true, skipPull: true }, { dir: a.dir });
+
+  const messages: string[] = [];
+  await runSync(
+    undefined,
+    { auto: false, push: true, skipPull: true },
+    { dir: b.dir, notify: (text) => void messages.push(text) }
+  );
+
+  assert.equal(await fs.readFile(path.join(b.dir, "skills", "skillA.md"), "utf8"), "# Skill A\n");
+  const summary = messages.find((m) => m.includes("pushed"));
+  assert.ok(summary, `expected a push notification, got: ${JSON.stringify(messages)}`);
+  assert.ok(summary.includes("pulled updates"));
+  assert.ok(!summary.includes("pulled updates, pulled updates"));
+  assert.equal(summary.match(/pulled updates/g)?.length, 1);
+
+  // Remote now has both files.
+  await runSync(undefined, { auto: false, push: false }, { dir: a.dir });
+  assert.equal(await fs.readFile(path.join(a.dir, "skills", "skillB.md"), "utf8"), "# Skill B\n");
+});

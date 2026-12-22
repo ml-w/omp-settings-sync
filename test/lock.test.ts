@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -62,3 +63,51 @@ test("withLock serializes concurrent in-process calls without self-deadlock", as
   assert.deepEqual(order, [1, 2]);
 });
 
+
+async function spawnLiveHolder(root: string): Promise<{ child: ChildProcess; lockFile: string }> {
+  const child = spawn(process.execPath, ["-e", "setTimeout(()=>{}, 5000)"], { stdio: "ignore" });
+  assert.ok(child.pid, "child process must have a pid");
+  const stateDir = path.join(root, ".git-sync");
+  await fs.mkdir(stateDir, { recursive: true });
+  const lockFile = path.join(stateDir, "lock");
+  await fs.writeFile(lockFile, JSON.stringify({ pid: child.pid, startedAt: new Date().toISOString() }));
+  return { child, lockFile };
+}
+
+test("withLock returns undefined after waitMs when another live PID holds the lock", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-lock-busy-"));
+  const { child, lockFile } = await spawnLiveHolder(root);
+  try {
+    let ran = false;
+    const result = await withLock(
+      undefined,
+      async () => {
+        ran = true;
+        return "should-not-run";
+      },
+      { dir: root },
+      { waitMs: 50 }
+    );
+    assert.equal(result, undefined);
+    assert.equal(ran, false);
+    // The foreign lock must be left intact.
+    assert.ok(await fs.stat(lockFile));
+  } finally {
+    child.kill();
+  }
+});
+
+test("withLock waits and runs the callback once the other live PID releases the lock", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-lock-wait-"));
+  const { child, lockFile } = await spawnLiveHolder(root);
+  try {
+    setTimeout(() => {
+      void fs.rm(lockFile, { force: true });
+    }, 150);
+    const result = await withLock(undefined, async () => "executed-after-wait", { dir: root }, { waitMs: 1500 });
+    assert.equal(result, "executed-after-wait");
+    await assert.rejects(async () => fs.stat(lockFile));
+  } finally {
+    child.kill();
+  }
+});
