@@ -472,3 +472,84 @@ export async function refreshMachineSidecar(dir: string, config: OmpSyncConfig =
     await fs.writeFile(path.join(stateDir(dir), "config.machine.yml"), extracted);
   } catch {}
 }
+
+interface YamlBlock {
+  key: string;
+  lines: string[];
+}
+
+/** Top-level `key:` blocks, including nested lines that belong to that key. */
+export function topLevelYamlBlocks(text: string): YamlBlock[] {
+  const blocks: YamlBlock[] = [];
+  let current: YamlBlock | undefined;
+  for (const line of text.split(/\r?\n/)) {
+    if (line.trim() === "") {
+      if (current) current.lines.push(line);
+      continue;
+    }
+    const indent = line.search(/\S/);
+    const match = indent === 0 ? /^([^:#\s][^:]*):/.exec(line) : undefined;
+    if (match?.[1]) {
+      current = { key: match[1], lines: [line] };
+      blocks.push(current);
+      continue;
+    }
+    if (current && indent > 0) current.lines.push(line);
+  }
+  for (const block of blocks) {
+    while (block.lines.length > 1 && block.lines[block.lines.length - 1]?.trim() === "") block.lines.pop();
+  }
+  return blocks;
+}
+
+async function applyYamlSidecar(target: string, sidecarPath: string): Promise<void> {
+  let sidecarText: string;
+  let current: string;
+  try {
+    sidecarText = await fs.readFile(sidecarPath, "utf8");
+    current = await fs.readFile(target, "utf8");
+  } catch {
+    return;
+  }
+  const present = new Set(topLevelYamlBlocks(current).map((block) => block.key));
+  const missing = topLevelYamlBlocks(sidecarText).filter((block) => !present.has(block.key));
+  if (missing.length === 0) return;
+  const ending = current.includes("\r\n") ? "\r\n" : "\n";
+  const base = current.endsWith("\n") ? current : current + ending;
+  await fs.writeFile(target, base + missing.map((block) => block.lines.join(ending)).join(ending) + ending);
+}
+
+async function applyJsonSidecar(target: string, sidecarPath: string): Promise<void> {
+  try {
+    const sidecar = JSON.parse(await fs.readFile(sidecarPath, "utf8")) as unknown;
+    const parsed = JSON.parse(await fs.readFile(target, "utf8")) as unknown;
+    if (!sidecar || typeof sidecar !== "object" || Array.isArray(sidecar)) return;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const record = parsed as Record<string, unknown>;
+    let changed = false;
+    for (const [key, value] of Object.entries(sidecar)) {
+      if (!Object.hasOwn(record, key)) {
+        record[key] = value;
+        changed = true;
+      }
+    }
+    if (changed) await fs.writeFile(target, JSON.stringify(record, null, 2) + "\n");
+  } catch {}
+}
+
+/**
+ * Put machine-local keys back into the working tree.
+ *
+ * Committed copies have those keys stripped. A checkout restores them only when
+ * the smudge filter runs; `filter.required` is false, so a failed filter (for
+ * example git invoking the omp binary) leaves `setupVersion` out and omp
+ * onboards again. Merging the sidecar back does not depend on that filter.
+ * Keys already present in the working tree are left alone.
+ */
+export async function applyMachineSidecar(dir: string): Promise<void> {
+  const state = stateDir(dir);
+  const yamlSidecar = path.join(state, "config.machine.yml");
+  await applyYamlSidecar(path.join(dir, "config.yml"), yamlSidecar);
+  await applyYamlSidecar(path.join(dir, "config.yaml"), yamlSidecar);
+  await applyJsonSidecar(path.join(dir, "settings.json"), path.join(state, "settings.machine.json"));
+}

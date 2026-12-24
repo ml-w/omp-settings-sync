@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Ctx, Deps } from "./config.js";
 import { dirOf, readConfig } from "./config.js";
-import { ensureAttributes, ensureFilter, refreshMachineSidecar } from "./filter.js";
+import { applyMachineSidecar, ensureAttributes, ensureFilter, refreshMachineSidecar } from "./filter.js";
 import { DEFAULT_SYNC_REPO_NAME, defaultGh, LIKELY_SYNC_REPO_NAMES, parseRepoReference, remoteFromArg } from "./gh.js";
 import {
   countAheadBehind,
@@ -26,7 +26,7 @@ import {
   upstreamRef,
 } from "./git.js";
 import { memorySnapshotHashes, restoreMemorySnapshots, writeMemorySnapshots } from "./memory.js";
-import { isSubagentChild, shouldCheckRemote, withLock, writeSyncState } from "./lock.js";
+import { isSubagentChild, shouldAutoSync, shouldCheckRemote, withLock, writeSyncState } from "./lock.js";
 
 import {
   ensureIgnoreRules,
@@ -109,7 +109,8 @@ export async function prepareCommit(deps?: Deps, ctx?: Ctx) {
   // replaced by mnemopi.snap, so drop them from the index (the files on disk are kept).
   const legacyDbs = (await git(["ls-files", "-z", "--", "memories/mnemopi"], dir)).stdout
     .split("\0")
-    .filter((f) => f.endsWith("/mnemopi.db"));
+    .filter(Boolean)
+    .filter(isDenied);
   if (legacyDbs.length) {
     await git(["rm", "--cached", "-q", "--", ...legacyDbs], dir);
   }
@@ -396,6 +397,7 @@ export async function runLink(
   }
 
   await git(["branch", "-u", `origin/${branch}`, branch], dir).catch(() => {});
+  await applyMachineSidecar(dir);
   const restoredMemory = await restoreMemorySnapshots(dir);
   if (restoredMemory.length) {
     notify(ctx, `omp-sync: restored memory databases: ${restoredMemory.join(", ")}. Restart omp to load them.`, "info", deps);
@@ -563,20 +565,23 @@ export async function runReset(ctx: Ctx, deps?: Deps): Promise<void> {
   const branch = await defaultBranch(dir);
   updateSyncProgress(ctx, 50, `Resetting to origin/${branch}...`);
 
-  // Smudge runs during reset --hard. Install a Node interpreter first so a
-  // leftover omp.exe filter cannot spawn another agent session.
-  await ensureFilter(dir, await readConfig(deps, ctx));
+  // Smudge runs during reset --hard. Install a Node interpreter and drop any
+  // info/attributes `-filter` override first, so a leftover omp filter cannot
+  // skip setupVersion and force onboarding again.
+  const config = await readConfig(deps, ctx);
+  await ensureAttributes(dir);
+  await ensureFilter(dir, config);
 
   // Discard all local changes, commits, and conflicts; force reset to remote branch
   await git(["reset", "--hard", `origin/${branch}`], dir);
   await git(["clean", "-fd"], dir).catch(() => {});
 
   updateSyncProgress(ctx, 80, "Restoring configuration & vault...");
-  const config = await readConfig(deps, ctx);
   await ensureIgnoreRules(dir, config);
   await ensureInfoExclude(dir);
   await ensureAttributes(dir);
   await ensureFilter(dir, config);
+  await applyMachineSidecar(dir);
   await refreshMachineSidecar(dir, config);
   await restoreMemorySnapshots(dir);
 
@@ -655,6 +660,7 @@ export async function runSync(
         changed.push("pulled updates");
       }
       if (options.skipRestore) return;
+      await applyMachineSidecar(dir);
       const restoredMemory = await restoreMemorySnapshots(
         dir,
         [...(await memorySnapshotHashes(dir))].filter(([rel, hash]) => memoryBefore.get(rel) !== hash).map(([rel]) => rel),
@@ -695,7 +701,7 @@ export async function runSync(
 
       const upstream = (await upstreamRef(dir)) ?? `origin/${await defaultBranch(dir)}`;
       if (upstream) {
-        const { behind } = await countAheadBehind(upstream, dir).catch(() => ({ behind: 0, ahead: 0 }));
+        const { behind } = await countAheadBehind(upstream, dir);
         if (behind > 0) {
           const memoryBefore = await memorySnapshotHashes(dir);
           updateSyncProgress(ctx, 70, "Integrating remote changes...");
@@ -782,21 +788,30 @@ export async function checkAndBackgroundSync(ctx: Ctx, deps?: Deps): Promise<boo
     ctx,
     async () => {
       const localChanges = await hasLocalChanges(dir);
-      const config = await readConfig(deps, ctx);
-      const checkRemote = localChanges || (await shouldCheckRemote(deps, config.autoSyncIntervalMinutes ?? 5));
+      const autoSyncAllowed = await shouldAutoSync(deps);
 
-      if (!localChanges && !checkRemote) return false;
-
-      const hasChanges = localChanges || (await hasRemoteChanges(dir));
-      if (checkRemote) {
-        await writeSyncState({ lastRemoteCheckAt: new Date().toISOString() }, dir).catch(() => {});
+      // If we have local changes, we ONLY proceed if auto-sync is allowed.
+      if (localChanges) {
+        if (!autoSyncAllowed) return false;
+        await writeSyncState({ lastAutoSyncAt: new Date().toISOString(), lastRemoteCheckAt: new Date().toISOString() }, dir);
+        await runSync(ctx, { auto: true, push: true }, deps);
+        return true;
       }
 
-      if (!hasChanges) return false;
+      // If no local changes, check remote if stale.
+      const checkRemote = await shouldCheckRemote(deps);
+      if (checkRemote) {
+        const hasRemote = await hasRemoteChanges(dir);
+        await writeSyncState({ lastRemoteCheckAt: new Date().toISOString() }, dir).catch(() => {});
 
-      await writeSyncState({ lastAutoSyncAt: new Date().toISOString(), lastRemoteCheckAt: new Date().toISOString() }, dir);
-      await runSync(ctx, { auto: true, push: true }, deps);
-      return true;
+        if (hasRemote) {
+          await writeSyncState({ lastAutoSyncAt: new Date().toISOString(), lastRemoteCheckAt: new Date().toISOString() }, dir);
+          await runSync(ctx, { auto: true, push: true }, deps);
+          return true;
+        }
+      }
+
+      return false;
     },
     deps
   );
